@@ -1,0 +1,15 @@
+# Python-generated files
+__pycache__/
+*.py[oc]
+build/
+dist/
+wheels/
+*.egg-info
+models/
+
+# Virtual environments
+.venv
+
+# other files
+tt.txt
+'compare ASR performance between vosk and.md'
