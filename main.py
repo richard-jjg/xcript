@@ -13,6 +13,7 @@ from vosk import Model, KaldiRecognizer
 from faster_whisper import WhisperModel
 import torch, openai
 import numpy as np
+from silero_vad import load_silero_vad, get_speech_timestamps
 from transformers import pipeline
 from deepmultilingualpunctuation import PunctuationModel
 # --- Load Environment Variables ---
@@ -140,14 +141,17 @@ class ASRComparisonApp:
                     # The VOSK partial result is the full partial sentence, so we replace the last one
                     self.update_partial_text_area(self.vosk_text, res_text)
                 else: # final
-                    # Clear any lingering partial text before appending the final
-                    self.update_partial_text_area(self.vosk_text, "")
-                    self.update_text_area(self.vosk_text, res_text)
+                    # Treat last partial text as the final one, i.e. keep it - no deleting in display area
                     self.vosk_last_partial_len = 0
 
             while not self.llm_result_queue.empty():
+                # LLM sends the full corrected text each time, so we replace.
                 res = self.llm_result_queue.get_nowait()
-                self.update_text_area(self.llm_text, res)
+                self.llm_text.config(state='normal')
+                # self.llm_text.delete(1.0, tk.END)
+                self.llm_text.insert(tk.END, res)
+                self.llm_text.see(tk.END)
+                self.llm_text.config(state='disabled')
 
             while not self.whisper_result_queue.empty():
                 res_type, res_text = self.whisper_result_queue.get_nowait()
@@ -253,9 +257,11 @@ class ASRComparisonApp:
         Transcribes audio from its queue using Vosk.
         """
         try:
+            # Initialize Silero VAD
             model = Model(VOSK_MODEL_PATH)
             recognizer = KaldiRecognizer(model, SAMPLE_RATE)
-            recognizer.SetWords(True)
+            recognizer.SetWords(False)
+            recognizer.SetPartialWords(False)
         except Exception as e:
             self.vosk_result_queue.put(('final', f"VOSK ERROR: Could not load model. {e}\n"))
             return
@@ -264,23 +270,27 @@ class ASRComparisonApp:
         while self.is_recording.is_set() or not self.audio_queue_vosk.empty():
             try:
                 data, _ = self.audio_queue_vosk.get(timeout=1) # Timestamp not used here yet
-                if recognizer.AcceptWaveform(data):
-                    result = json.loads(recognizer.Result())
-                    text = result.get('text', '')
-                    if text:
-                        self.vosk_result_queue.put(('final', "\n" + text + " "))
-                        self.llm_input_queue.put(text + " ")
-                else:
-                    partial_result = json.loads(recognizer.PartialResult())
-                    partial_text = partial_result.get('partial', '')
-                    if partial_text:
-                        self.vosk_result_queue.put(('partial', "\n" + partial_text + " "))
+
+                intermediate_result=recognizer.AcceptWaveform(data)
+                partial_result = json.loads(recognizer.PartialResult())
+                partial_text = partial_result.get('partial', '')
+                if partial_text:
+                    self.vosk_result_queue.put(('partial', partial_text + " "))
+
+                if intermediate_result: 
+                    self.vosk_result_queue.put(('final', " "))
+                    # flush block intermediate final results
+                    final_result = json.loads(recognizer.Result())
+                    final_text = final_result.get('text', '')
+                    if final_text:
+                        self.llm_input_queue.put(final_text + " ")
+
             except queue.Empty:
                 continue
         final_result = json.loads(recognizer.FinalResult())
         final_text = final_result.get('text', '')
         if final_text:
-            self.vosk_result_queue.put(('final', "\n" + final_text + " "))
+            self.vosk_result_queue.put(('final', final_text))
         print("Vosk thread stopped.")
 
     def transcribe_whisper(self):
@@ -365,9 +375,6 @@ class ASRComparisonApp:
                 self.whisper_result_queue.put(('final', f"WHISPER ERROR: {e}\n"))
                 break
         print("Whisper thread stopped.")
-        # One final check to flush any remaining text
-        if current_utterance:
-            self.whisper_result_queue.put(('final', current_utterance + "\n"))
 
 
     def correct_with_llm(self):
@@ -392,17 +399,20 @@ class ASRComparisonApp:
         print("LLM corrector thread started.")
         text_buffer = ""
         system_prompt = """
-            You are a transcription correction assistant. Correct the following raw, unpunctuated text. 
-            Add punctuation, fix grammar, and ensure it is a coherent paragraph. 
-                - Punctuation: Inserting commas, periods, question marks, and capitalization. 
-                - Typos/Spelling: Fixing substitution errors that sound similar (homophones) but are incorrect in context (e.g., "for our" instead of "four hour"). 
-                - Named Entity Recognition: Replacing a misrecognized entity with the correct one (e.g., "tyson valley" to "Tysons Corner" or "google bard" to "Google Bard").
-                - Numbers and Currency: Converting spoken forms to digits and symbols (e.g., "four hundred dollars" to "$400").
-                - Acronyms and Initialisms: Ensuring correct capitalization and spacing (e.g., "a S R" to "ASR").
-                    
-            Do not add any commentary or preamble. Just provide the corrected text.
+            You are a transcription correction assistant. You will be given a block of previously corrected text from an ongoing transcription, and a new chunk of raw, unpunctuated text that follows it.
+            Your task is to:
+            1.  Correct the new raw text chunk for grammar, spelling, and punctuation.
+            2.  Append your corrected text to the previously corrected text you were given.
+            3.  Ensure the transition between the old and new text is seamless and grammatically correct. You may need to modify the end of the previous text (e.g., change a period to a comma) to merge the new chunk correctly.
+            4.  Return ONLY the complete, updated, and corrected paragraph. Do not add any commentary, preamble, or explanations.
+
+            Example:
+            - Previous Corrected Text (assistant): "Hello, my name is John."
+            - New Raw Text (user): "i live in new york"
+            - Your Output: "Hello, my name is John. I live in New York."
             """
 
+        full_corrected_text = ""
         while self.is_recording.is_set() or not self.llm_input_queue.empty():
             try:
                 text_buffer += self.llm_input_queue.get(timeout=1)
@@ -413,20 +423,20 @@ class ASRComparisonApp:
                 else:
                     continue # Continue waiting for input
 
-            # Process the buffer when it has enough content or when recording stops
-            if len(text_buffer.split()) > 20 or (not self.is_recording.is_set() and text_buffer):
+            if text_buffer:
                 try:
                     completion = client.chat.completions.create(
                         model=LLM_MODEL,
                         messages=[
                             {"role": "system", "content": system_prompt},
+                            {"role": "assistant", "content": full_corrected_text},
                             {"role": "user", "content": text_buffer}
                         ],
-                        temperature=0
+                        temperature=0.
                     )
-                    corrected_text = completion.choices[0].message.content
-                    self.llm_result_queue.put("\n" + corrected_text)
-                    text_buffer = "" # Clear buffer after processing
+                    full_corrected_text = completion.choices[0].message.content.strip()
+                    self.llm_result_queue.put("\n" + full_corrected_text)
+                    text_buffer = "" # Clear buffer after this chunk is processed
                 except Exception as e:
                     self.llm_result_queue.put(f"\nLLM API ERROR: {e}\n")
 
