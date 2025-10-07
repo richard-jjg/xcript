@@ -148,7 +148,7 @@ class ASRComparisonApp:
                 # LLM sends the full corrected text each time, so we replace.
                 res = self.llm_result_queue.get_nowait()
                 self.llm_text.config(state='normal')
-                # self.llm_text.delete(1.0, tk.END)
+                self.llm_text.delete(1.0, tk.END)
                 self.llm_text.insert(tk.END, res)
                 self.llm_text.see(tk.END)
                 self.llm_text.config(state='disabled')
@@ -397,46 +397,43 @@ class ASRComparisonApp:
             return
 
         print("LLM corrector thread started.")
-        text_buffer = ""
-        system_prompt = """
-            You are a transcription correction assistant. You will be given a block of previously corrected text from an ongoing transcription, and a new chunk of raw, unpunctuated text that follows it.
-            Your task is to:
-            1.  Correct the new raw text chunk for grammar, spelling, and punctuation.
-            2.  Append your corrected text to the previously corrected text you were given.
-            3.  Ensure the transition between the old and new text is seamless and grammatically correct. You may need to modify the end of the previous text (e.g., change a period to a comma) to merge the new chunk correctly.
-            4.  Return ONLY the complete, updated, and corrected paragraph. Do not add any commentary, preamble, or explanations.
 
-            Example:
-            - Previous Corrected Text (assistant): "Hello, my name is John."
-            - New Raw Text (user): "i live in new york"
-            - Your Output: "Hello, my name is John. I live in New York."
-            """
 
-        full_corrected_text = ""
+        system_prompt = (
+            "You are an expert AI editor. Your task is to correct grammar, spelling, "
+            "and punctuation in the provided text.\n"
+            "- The text is a raw, streaming transcript. As new blocks of text arrive, you must "
+            "re-evaluate and re-correct the entire transcript to ensure contextual accuracy.\n"
+            "- Maintain the original meaning and tone.\n"
+            "- Do not add any new information or summaries.\n"
+            "- Only output the corrected text. Do not include any preambles like "
+            "'Here is the corrected text:'."
+        )        
+
+        text_to_correct = ""
         while self.is_recording.is_set() or not self.llm_input_queue.empty():
             try:
-                text_buffer += self.llm_input_queue.get(timeout=1)
+                text_to_correct = (text_to_correct + ' ' + self.llm_input_queue.get(timeout=1)).strip()
             except queue.Empty:
                 # If recording stops and there's text left in the buffer, process it.
-                if not self.is_recording.is_set() and text_buffer:
+                if not self.is_recording.is_set() and text_to_correct:
                     pass # The logic below will handle the final processing.
                 else:
                     continue # Continue waiting for input
 
-            if text_buffer:
+            if text_to_correct:
                 try:
+                    user_query = f"Correct the following transcript:\n\n---\n{text_to_correct}\n---"
                     completion = client.chat.completions.create(
                         model=LLM_MODEL,
                         messages=[
                             {"role": "system", "content": system_prompt},
-                            {"role": "assistant", "content": full_corrected_text},
-                            {"role": "user", "content": text_buffer}
+                            {"role": "user", "content": user_query}
                         ],
-                        temperature=0.
+                        temperature=0.05
                     )
                     full_corrected_text = completion.choices[0].message.content.strip()
-                    self.llm_result_queue.put("\n" + full_corrected_text)
-                    text_buffer = "" # Clear buffer after this chunk is processed
+                    self.llm_result_queue.put(full_corrected_text)
                 except Exception as e:
                     self.llm_result_queue.put(f"\nLLM API ERROR: {e}\n")
 
