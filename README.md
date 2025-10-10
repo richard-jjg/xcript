@@ -4,9 +4,7 @@ X-Cript is a desktop application built with Python and Tkinter for real-time, si
 
 Additionally, it features an integration with a local Large Language Model (LLM) to provide a live, corrected version of the Vosk transcript, fixing grammar, punctuation, and spelling mistakes on the fly.
 
-<p align="center">
-  <video src="data/demo.mp4" controls="controls" style="max-width: 720px;"></video>
-</p>
+[![Click to see the demo video](data/demo.png)](data/demo.mp4)
 
 ## Features
 
